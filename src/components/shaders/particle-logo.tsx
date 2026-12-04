@@ -1,10 +1,10 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { SimpleIcon } from 'simple-icons'
-import { useAfterEntrance } from '@/lib/after-paint'
 import { cssColor, type Theme, useTheme } from '@/lib/theme'
 import { useReducedMotion } from '@/lib/use-media-query'
 import fragmentShader from './particle-logo.frag?raw'
 import vertexShader from './particle-logo.vert?raw'
+import { rasterise } from './rasterise'
 
 export type Logo = {
   /** Only the outline and brand colour are used, so logos outside Simple Icons can be passed in too. */
@@ -61,47 +61,16 @@ function brand(hex: string, bg: number[], light: boolean) {
   return out
 }
 
-/**
- * The cells of a g×g grid the logo covers, as x, y pairs in -1..1. Sampling every logo on the
- * same grid keeps the particle density even; sorting by angle means particle i lands at a
- * similar angle in every logo, so morphs travel locally.
- */
+/** A logo's cells (see rasterise), cached per logo and grid: coming back to the page reuses them. */
 function sample(logo: Logo, g: number) {
-  // Cached per logo and grid: coming back to the page would otherwise rasterise every logo again,
-  // ~35ms, right in the page transition.
-  const byGrid = samples.get(logo) ?? new Map<number, [number, number, number][]>()
-  samples.set(logo, byGrid)
-  const hit = byGrid.get(g)
-  if (hit) return hit
-  const cells = rasterise(logo, g)
-  byGrid.set(g, cells)
-  return cells
+  return samples.get(logo)?.get(g) ?? cache(logo, g, rasterise(logo.icon.path, logo.weight, g))
 }
 const samples = new WeakMap<Logo, Map<number, [number, number, number][]>>()
 
-function rasterise({ icon, weight }: Logo, g: number) {
-  const cv = document.createElement('canvas')
-  cv.width = cv.height = g
-  const ctx = cv.getContext('2d', { willReadFrequently: true })!
-  const s = g / 28 // viewBox -2 -2 28 28
-  ctx.setTransform(s, 0, 0, s, 2 * s, 2 * s)
-  const path = new Path2D(icon.path)
-  ctx.fill(path)
-  if (weight) {
-    ctx.lineWidth = weight
-    ctx.lineJoin = 'round'
-    ctx.stroke(path)
-  }
-  const d = ctx.getImageData(0, 0, g, g).data
-  const cells: [number, number, number][] = []
-  for (let j = 0; j < g; j++)
-    for (let i = 0; i < g; i++) {
-      if (d[(j * g + i) * 4 + 3] < 100) continue
-      const x = ((i + 0.5) / g) * 2 - 1
-      const y = 1 - ((j + 0.5) / g) * 2
-      cells.push([x, y, Math.atan2(y, x)])
-    }
-  cells.sort((a, b) => a[2] - b[2])
+function cache(logo: Logo, g: number, cells: [number, number, number][]) {
+  const byGrid = samples.get(logo) ?? new Map<number, [number, number, number][]>()
+  samples.set(logo, byGrid)
+  byGrid.set(g, cells)
   return cells
 }
 
@@ -190,17 +159,12 @@ function tile(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, logos: Logo
     pending = 0
     for (let i = 0; i < n; i++) {
       const o = i * 3
+      // The first sampling leaves them at 0: the first show() places them (see `first` there).
       if (old.n) {
         // Both orders are by angle, so the nearest old particle is at the same fraction.
         const j = Math.floor((i * old.n) / n) * 3
         pos.set(old.pos.subarray(j, j + 3), o)
         col.set(old.col.subarray(j, j + 3), o)
-      } else {
-        // Start as a loose sphere so the first logo assembles.
-        const a = Math.random() * 6.283
-        const z = Math.random() * 2 - 1
-        const r = 1.3 * Math.sqrt(1 - z * z)
-        pos.set([r * Math.cos(a), r * Math.sin(a), z * 1.3], o)
       }
       home.set(pos.subarray(o, o + 3), o)
       // Varied stiffness, so the swarm arrives unevenly.
@@ -216,12 +180,15 @@ function tile(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, logos: Logo
   let reach = 0.32 // repel radius in model units; set from CSS px by setRepel
   let reachPx = 20
   let burst = 5
-  let palette: number[][] = logos.map(() => [0, 0, 0])
+  // A colour per logo, then the page colour (PAGE) that the first logo sweeps in from.
+  const PAGE = logos.length
+  let palette: number[][] = [...logos, null].map(() => [0, 0, 0])
   let shade = [0.45, 1, 0]
   let reduced = false
   let touch = false
   let shown: number | null = null
   let current = -1
+  let queued = -1 // the first logo, held until the tile is on screen
   let pending = 0
   let onCount: (count: number) => void = () => {}
   let visible = false
@@ -355,6 +322,9 @@ function tile(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, logos: Logo
 
   function show(logo: number) {
     const now = performance.now()
+    // The first logo, shown once the tile is on screen (see `queued`), sweeps in: its particles
+    // start in place in the page colour, and a slower, dithered left-to-right wave colours them in.
+    const first = current < 0
     current = logo
     changedAt = now
     onCount(Math.min(homes[logo].length, n))
@@ -371,12 +341,19 @@ function tile(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, logos: Logo
         release[i] = 0
         continue
       }
+      if (first) {
+        pos.set([x, y, 0], o)
+        home.set([x, y, 0], o)
+        col.set(palette[PAGE], o)
+        target[i] = PAGE
+      }
       next.set([x, y, 0], o)
       nextTarget[i] = logo
       if (!release[i]) pending++
-      release[i] = now + ((x + 1) / 2) * 220 + Math.random() * 80 // left-to-right sweep
+      // Left-to-right sweep; the random part dithers its edge.
+      release[i] = now + ((x + 1) / 2) * (first ? 500 : 220) + Math.random() * (first ? 160 : 80)
     }
-    if (!reduced) rot.vy += 2.5 // a swing on every morph shows the depth
+    if (!reduced && !first) rot.vy += 2.5 // a swing on every morph shows the depth
     wake()
   }
 
@@ -437,6 +414,7 @@ function tile(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, logos: Logo
   const io = new IntersectionObserver(([entry]) => {
     visible = entry.isIntersecting
     if (!visible) return
+    if (current < 0 && queued >= 0) return show(queued)
     livelyUntil = performance.now() + LIVELY_MS
     wake()
   })
@@ -478,7 +456,7 @@ function tile(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, logos: Logo
     setTheme(theme: Theme) {
       const bg = cssColor('bg')
       const light = theme === 'light'
-      palette = logos.map((l) => brand(l.icon.hex, bg, light))
+      palette = [...logos.map((l) => brand(l.icon.hex, bg, light)), bg]
       shade = light ? [0.45, 1, 0.25] : [0.45, 1, 0.3]
       wake()
     },
@@ -496,8 +474,11 @@ function tile(gl: WebGL2RenderingContext, canvas: HTMLCanvasElement, logos: Logo
     },
     setShown(logo: number | null) {
       shown = logo
-      if (logo !== null && logo !== current) show(logo)
-      else if (current < 0) show(Math.floor(Math.random() * logos.length))
+      if (current < 0) {
+        // Nothing drawn until the tile is on screen, so the intro plays where it's seen.
+        queued = logo ?? (queued >= 0 ? queued : Math.floor(Math.random() * logos.length))
+        if (visible) show(queued)
+      } else if (logo !== null && logo !== current) show(logo)
     },
     destroy() {
       clearInterval(idle)
@@ -566,10 +547,41 @@ function Tile({
 }
 
 /**
- * The tile is created once the page's entrance has played: building its WebGL context and
- * sampling the logos any earlier would stutter the transition and the blurred entrance.
+ * Samples the logos in a worker. On the main thread it froze the page for ~150ms on a slow phone
+ * (the first 2D fill alone ~80ms), in the middle of the blurred entrance or a page transition.
+ * If the worker fails, Tile samples on the main thread instead (sample's cache misses).
  */
+function useSampled(logos: Logo[], g: number) {
+  const [done, setDone] = useState(false)
+  useEffect(() => {
+    const todo = logos.filter((l) => !samples.get(l)?.has(g))
+    if (!todo.length) return setDone(true)
+    const worker = new Worker(new URL('./particle-logo.worker.ts', import.meta.url), {
+      type: 'module',
+    })
+    let left = todo.length
+    worker.onmessage = ({
+      data: { i, cells },
+    }: MessageEvent<{ i: number; cells: Float32Array }>) => {
+      const tuples: [number, number, number][] = []
+      for (let k = 0; k < cells.length; k += 3) tuples.push([cells[k], cells[k + 1], cells[k + 2]])
+      cache(todo[i], g, tuples)
+      if (--left) return
+      worker.terminate()
+      setDone(true)
+    }
+    worker.onerror = () => {
+      worker.terminate()
+      setDone(true)
+    }
+    worker.postMessage({ g, paths: todo.map((l) => [l.icon.path, l.weight]) })
+    return () => worker.terminate()
+  }, [logos, g])
+  return done
+}
+
+/** The tile is created once the logos are sampled (Tile's resample then reads the cache). */
 export function ParticleLogo(props: Props) {
-  const ready = useAfterEntrance()
+  const ready = useSampled(props.logos, props.grid ?? 140)
   return ready ? <Tile {...props} /> : <div aria-hidden className={props.className} />
 }
