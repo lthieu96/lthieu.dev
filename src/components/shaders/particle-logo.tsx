@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import type { SimpleIcon } from 'simple-icons'
-import { useAfterPaint } from '@/lib/after-paint'
+import { useAfterEntrance } from '@/lib/after-paint'
 import { cssColor, type Theme, useTheme } from '@/lib/theme'
 import { useReducedMotion } from '@/lib/use-media-query'
 import fragmentShader from './particle-logo.frag?raw'
@@ -566,10 +566,10 @@ function Tile({
 }
 
 /**
- * The tile is created the frame after the page first paints: building its WebGL context and
- * sampling the logos inside a page transition would hold the transition back.
+ * The tile is created once the page's entrance has played: building its WebGL context and
+ * sampling the logos any earlier would stutter the transition and the blurred entrance.
  */
 export function ParticleLogo(props: Props) {
-  const ready = useAfterPaint()
+  const ready = useAfterEntrance()
   return ready ? <Tile {...props} /> : <div aria-hidden className={props.className} />
 }
